@@ -1,5 +1,9 @@
 // plants.js — the seed dataset: 34 plants installed 4 September 2026,
-// plus a redbud and a 'Brandywine' viburnum added since.
+// plus a redbud and a 'Brandywine' viburnum added since, and a swamp rose
+// mallow and three inkberries planted 15 November 2026.
+//
+// photoCredit / photoSource: attribution for photos that are not your own
+// (author, licence, source page). Shown under the blurb on the Plants tab.
 //
 // ballDiaIn / ballDepthIn follow ANSI Z60.1 nursery-stock conventions for the
 // graded heights; container sizes use the pot's own dimensions.
@@ -153,6 +157,50 @@ const TEMPLATES = [
     retireAfter: '2027-04-01',
     note: 'Prairie plant — established after one season. Held moist, it rots.',
   },
+  {
+    key: 'hibiscus', short: 'Mallow', photo: './photos/hibiscus.jpg',
+    photoCredit: 'StarInsane135, CC BY 4.0, via Wikimedia Commons',
+    photoSource: 'https://commons.wikimedia.org/wiki/File:Pink_Hibiscus_moscheutos_flower.jpg',
+    blurb: 'Wetland perennial with dinner-plate flowers in late summer. Dies to the '
+         + 'ground every winter and comes up late — often not until June — so bare '
+         + 'soil in May is normal, not a loss. Thirsty all growing season: it can '
+         + 'be due while its gauge still reads "Moist", and that is intentional '
+         + '(its own threshold is 0.25, inside the Moist band).',
+    name: 'Swamp Rose Mallow', botanical: 'Hibiscus moscheutos',
+    cultivar: '', sizeLabel: '#7', qty: 1,
+    planted: '2026-11-15',
+    // Herbaceous: no leaves, no roots growing, no water use from the first
+    // hard freeze until it emerges. Its establishment clock starts at
+    // emergence, not on the November planting day.
+    dormancy: { from: 'hardFrost', until: '05-20' },
+    estabFrom: '2027-05-20',
+    ballDiaIn: 13, ballDepthIn: 11, bufferFactor: 1.4, rootAccess0: 0.90,
+    heightFt: 2, spreadFt: 2, ringDiaFt: 2, interception: 0.10,
+    nurseryGal: 4, sun: 'full', evergreen: false,
+    // High water need. The model has no species water-use coefficient, so this
+    // is expressed as low tolerance to drying instead: due at a quarter of the
+    // reachable reservoir rather than the yard's third.
+    mad: 0.25,
+    note: 'Dormant from the first hard freeze until 20 May; establishment counted '
+        + 'from emergence. Spent summer 2026 in a planter '
+        + 'by the south wall of the house.',
+  },
+  {
+    key: 'ilex-glabra', short: 'Inkb', photo: './photos/ilex-glabra.jpg',
+    photoCredit: 'Alex Abair, CC BY 4.0, via Wikimedia Commons',
+    photoSource: 'https://commons.wikimedia.org/wiki/File:Ilex_glabra_251258596.jpg',
+    blurb: 'Native evergreen holly of wet woodland edges, with small glossy leaves '
+         + 'and black berries. Keeps its leaves, and keeps drinking, all winter — '
+         + 'water it in a dry winter spell when the ground is not frozen.',
+    name: 'Inkberry', botanical: 'Ilex glabra',
+    cultivar: '(cultivar unknown)', sizeLabel: '#7', qty: 3,
+    planted: '2026-11-15',
+    ballDiaIn: 13, ballDepthIn: 11, bufferFactor: 1.4, rootAccess0: 0.90,
+    heightFt: 1.5, spreadFt: 1.5, ringDiaFt: 2, interception: 0.15,
+    nurseryGal: 4, sun: 'full', evergreen: true,
+    note: 'The straight species reaches 5–8 ft and suckers; the two among the '
+        + 'west-side junipers will meet them within a few years.',
+  },
 ];
 
 
@@ -211,6 +259,15 @@ export const LAYOUT = {
   'panicum-7':       [16.9, 8.9],
   'panicum-8':       [17.9, 9.3],
   'panicum-9':       [18.8, 8.9],
+
+  // Planted 15 November 2026. Approximate — check on the map.
+  // Mallow: halfway north-south, middle of the eastern third.
+  'hibiscus':        [16.7, 5.0],
+  // Inkberries 2 ft (0.6 m) in from the west fence. 1 and 2 bracket juniper 4
+  // among the south-west junipers; 3 is 2 m south of the north-west corner.
+  'ilex-glabra-1':   [ 0.6, 7.3],
+  'ilex-glabra-2':   [ 0.6, 8.4],
+  'ilex-glabra-3':   [ 0.6, 2.0],
 };
 
 export function seedPlants() {

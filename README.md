@@ -50,6 +50,23 @@ Or open `tests/tests.html` in a browser. Unit assertions plus behavioural checks
 that the model reproduces the nursery's published cadence and that an
 established plant needs water far less often than a new one.
 
+**Known issues — two expected failures.**
+
+*k0 is above 1 for every woody plant* fails for the three inkberries. A
+1.5 × 1.5 ft plant on a 13-inch #7 ball gives a raw K₀ of 0.85, which clamps to
+the 1.0 floor (`k0Min`), so the model gives them no transplant boost: about 5.5
+days between waterings at a September ET₀ of 0.15 in/day. The spread is an
+estimate; a measured spread of 2 ft would give K₀ 1.14 and pass. Accepted for
+now rather than exempting the inkberry or guessing a dimension.
+
+*September cadence lands in the nursery
+2–3 day window* fails for `juniper-1` at 4.9 days against a 4.5-day ceiling.
+This is a calibration question, not a bug. Since `simulate()` was fixed to
+evaluate capacity on the simulated date (ATBD finding F1) the result no longer
+depends on the day the suite runs; at ET₀ 0.15 in/day the juniper lands at
+4.0 days, but the test uses 0.12 in/day. Whether to retune the juniper (a
+foliage-density factor), the test's ET₀ or its window is an open decision.
+
 ---
 
 ## The model
@@ -151,13 +168,40 @@ both, and it silently drives that plant's kSite toward its floor. When a plant
 nags too often, say what is actually true instead: give it its own `mad`, or
 mute it.
 
+### Dormancy and frozen ground
+
+**Dormancy** is opt-in per variety. A plant carrying
+`dormancy: { from: 'hardFrost', until: 'MM-DD' }` is dormant from the season's
+first daily low at or below 28 °F (`hardFrostF`) until that date the next
+spring. A season runs from 1 August. While dormant it uses no water and is
+never due, but rain and logged water still refill it. If no low temperature is
+available for the season at all — offline, or an old weather cache — dormancy
+starts on 1 November (`frostFallback`) instead. Only the swamp rose mallow
+uses it; the deciduous shrubs still run all winter on the low winter ET₀.
+
+`estabFrom` moves the start of the establishment clock (`k_estab`,
+`root_access`) off the planting date. The mallow went in dormant on 15
+November and grows no roots until it emerges, so its clock starts on 20 May.
+
+**Frozen ground** applies to the whole yard. After `frozenDays` (2) consecutive
+days with highs at or below `frozenMaxF` (32 °F), nothing is listed as due, and
+it stays that way until 2 consecutive days have been above it — a single mild
+afternoon does not reopen watering. A day with no recorded high breaks either
+run. The water balance keeps running underneath, so an evergreen that dried
+out during a cold spell comes up due once the ground thaws: winter watering in
+dry spells, never onto frozen ground. Air temperature is a proxy for soil
+temperature; mulched soil freezes later and thaws later.
+
 ### Per-plant thresholds, and muting
 
 `mad` is a global default, but drought tolerance is a property of the plant.
 Any plant may carry its own `mad`, and the switchgrass does — 0.65 against the
 yard's 0.33, because a #1 pot holds a sixth of a gallon and a prairie plant
 genuinely rides out drying that would stress a freshly dug conifer. That takes
-it from roughly two days to three.
+it from roughly two days to three. The swamp rose mallow goes the other way:
+0.25, because it is a wetland plant with a high water need and the model has no
+species water-use coefficient. It can therefore be due while its gauge still
+reads Moist (0.15–0.40), which is intended.
 
 `muted: true` keeps a plant fully tracked — depletion, doses, history — but
 never lists it as due. Use it for anything you would rather judge by eye.
@@ -176,7 +220,7 @@ Consequences, plainly:
   installs of the same code with two separate sets of data. Watering logged on
   the phone does not appear on the laptop, ever.
 - **Nobody else sees your data.** If you send the Pages URL to a neighbour, they
-  get the app with the original 35 plants and an empty log. Nothing of yours
+  get the app with the original 40 plants and an empty log. Nothing of yours
   crosses over — and nothing of theirs comes back.
 - **GitHub cannot sync it.** Pages is static hosting: it hands out files and
   cannot receive anything. A push updates the *code* for every browser on the
@@ -231,8 +275,11 @@ Only `Reset everything` in Settings discards data.
 ## Photos
 
 Drop one image per variety into `photos/`, named after the plant key —
-`juniper.jpg` covers all eight Skyrockets, so thirteen files cover all
-thirty-six plants. See `photos/README.md` for the list. Around 400x400 is
+`juniper.jpg` covers all eight Skyrockets, so fifteen files cover all
+forty plants. See `photos/README.md` for the list.
+Photos that are not your own carry a `photoCredit` and `photoSource` in
+`plants.js`, shown as a credit line on the Plants tab; the mallow and inkberry
+photos are CC BY 4.0 from Wikimedia Commons. Around 400x400 is
 plenty; these get cached for offline use. Missing files are not an error, and
 the app hides any image that fails to load.
 
@@ -242,7 +289,7 @@ Positions are metres on a **local grid** with the origin at the north-west
 corner of the plot — x runs east, y runs south — edited by dragging. They are
 deliberately not latitude and longitude.
 
-All 35 start pre-placed. `LAYOUT` in `plants.js` is read off the nursery's
+All 40 start pre-placed. `LAYOUT` in `plants.js` is read off the nursery's
 planting plan, rotated so north is up and the house is along the south edge:
 the big specimens at the north-east, the Cornus run west along the north
 boundary, the mixed bed in the north-west corner, the winterberry-and-
@@ -286,7 +333,7 @@ plant's log entries, since an orphaned entry would distort the by-date view.
 | | |
 |---|---|
 | `js/model.js`   | the water balance. Pure, no DOM, unit-tested |
-| `js/plants.js`  | the 34-plant seed dataset |
+| `js/plants.js`  | the 40-plant seed dataset |
 | `js/weather.js` | Open-Meteo fetch, cache, climatology fallback |
 | `js/store.js`   | persistence and the daily integration step |
 | `js/app.js`     | UI |

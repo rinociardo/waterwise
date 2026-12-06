@@ -6,10 +6,12 @@ import {
   rootAccess, ballAreaSqft, k0, kEstab,
   dailyUseGal, rainGainGal, recommend, applyReading, simulate, meanInterval,
   bandForFraction, clamp, madFor,
+  hardFrostOnset, isDormant, groundFrozen, conditionsOn, stepDay, estabStart,
 } from '../js/model.js';
 import { seedPlants, PLANT_TEMPLATES } from '../js/plants.js';
 import { mergeSeed } from '../js/store.js';
 import * as store from '../js/store.js';
+import { isoDay } from '../js/weather.js';
 
 const results = [];
 function check(name, fn) {
@@ -262,6 +264,55 @@ check('hand-added plants survive a merge', () => {
   ok(m.plants.some(p => p.id === 'my-fig'), 'custom plant dropped');
 });
 
+// ATBD F3: a seed change on load used to reset lastStepDate but not depletion,
+// so the load path's advanceToToday() replayed the season on top of it.
+function seasonDays(from, et0 = 0.12, rainEvery = 6, rainIn = 0.4) {
+  const out = [];
+  const d = new Date(from + 'T12:00:00');
+  const end = isoDay();
+  for (let i = 0; ; i++) {
+    const date = d.toISOString().slice(0, 10);
+    if (date > end) break;
+    out.push({ date, et0In: et0, rainIn: i % rainEvery === rainEvery - 1 ? rainIn : 0 });
+    d.setDate(d.getDate() + 1);
+  }
+  return out;
+}
+
+check('a seed change on load replays from zero, exactly like rebuild (F3)', () => {
+  const weather = seasonDays('2026-09-04');
+  const log = [{ ts: 1, date: '2026-09-10', plantId: 'thuja', type: 'water', gallons: 10 }];
+  // A saved state from before the redbud existed, already integrated to today.
+  const saved = {
+    plants: seedPlants().filter(p => p.id !== 'redbud'),
+    log, removedSeedIds: [], cfg: CFG, site: {},
+  };
+  store.advanceToToday(saved, weather);
+  ok(saved.plants.some(p => p.depletionGal > 0), 'precondition: state carries depletion');
+
+  const m = store.reconcileSeed(saved);
+  eq(m.added, 1, 'redbud added');
+  eq(saved.lastStepDate, null, 'replay requested');
+  ok(saved.plants.every(p => p.depletionGal === 0), 'depletion zeroed before the replay');
+  store.advanceToToday(saved, weather);          // what the load path does
+
+  const ref = { plants: seedPlants(), log, removedSeedIds: [], cfg: CFG, site: {} };
+  store.rebuild(ref, weather);
+  for (const p of ref.plants) {
+    const q = saved.plants.find(x => x.id === p.id);
+    near(q.depletionGal, p.depletionGal, 1e-9, `${p.id}`);
+  }
+});
+
+check('an unchanged seed leaves the integrated state alone', () => {
+  const st = { plants: seedPlants(), log: [], removedSeedIds: [], cfg: CFG, site: {} };
+  store.advanceToToday(st, seasonDays('2026-09-04'));
+  const before = st.plants.map(p => p.depletionGal), last = st.lastStepDate;
+  store.reconcileSeed(st);
+  eq(st.lastStepDate, last, 'no replay requested');
+  ok(st.plants.every((p, i) => p.depletionGal === before[i]), 'depletion untouched');
+});
+
 // ── per-plant threshold and muting ──────────────────────────────────────────
 check('switchgrass carries its own depletion threshold', () => {
   ok(madFor(byId('panicum-1'), CFG) > CFG.mad,
@@ -288,6 +339,191 @@ check('a muted plant is never due but is still tracked', () => {
   eq(r.due, false, 'muted plants must not nag');
   ok(r.depletionFrac > 0.9, 'but depletion is still computed');
   ok(r.gallons > 0, 'and a dose is still available on demand');
+});
+
+// ── dormancy and frozen ground ──────────────────────────────────────────────
+// A day list with lows and highs. `lows`/`highs` override the defaults by date.
+function tempDays(from, to, { et0 = 0.04, rain = 0, lo = 40, hi = 55, lows = {}, highs = {} } = {}) {
+  const out = [];
+  const d = new Date(from + 'T12:00:00');
+  for (;;) {
+    const date = d.toISOString().slice(0, 10);
+    if (date > to) break;
+    out.push({ date, et0In: et0, rainIn: typeof rain === 'function' ? rain(date) : rain,
+               tMinF: date in lows ? lows[date] : lo,
+               tMaxF: date in highs ? highs[date] : hi });
+    d.setDate(d.getDate() + 1);
+  }
+  return out;
+}
+
+// A #7 herbaceous perennial with a dormancy period, independent of the seed
+// list so these tests do not depend on which plants happen to be in it.
+const PERENNIAL = {
+  id: 'test-perennial', planted: '2026-11-10', estabFrom: '2027-05-20',
+  dormancy: { from: 'hardFrost', until: '05-20' },
+  ballDiaIn: 13, ballDepthIn: 11, bufferFactor: 1.4, rootAccess0: 0.90,
+  heightFt: 2, spreadFt: 2, interception: 0.10, kSite: 1, mad: 0.25, depletionGal: 0,
+};
+
+check('first hard freeze is the earliest low at or below 28 °F this season', () => {
+  const days = tempDays('2026-10-01', '2026-12-31',
+    { lows: { '2026-11-03': 30, '2026-11-18': 27, '2026-12-02': 20 } });
+  eq(hardFrostOnset(days, '2026-11-17', CFG), null, 'a 30 °F low is a frost, not a hard freeze');
+  eq(hardFrostOnset(days, '2026-11-18', CFG), '2026-11-18', 'onset on the day itself');
+  eq(hardFrostOnset(days, '2026-12-20', CFG), '2026-11-18', 'stays the first one');
+  const spring = tempDays('2027-01-01', '2027-03-01', { lows: { '2027-01-05': 15 } });
+  eq(hardFrostOnset([...days, ...spring], '2027-02-01', CFG), '2026-11-18', 'season spans the new year');
+  eq(hardFrostOnset([...days, ...spring], '2027-09-01', CFG), null, 'a new season starts on 1 August');
+});
+
+check('with no low temperatures at all, dormancy falls back to 1 November', () => {
+  const clim = tempDays('2026-10-01', '2026-12-31', { lo: null, hi: null });
+  eq(hardFrostOnset(clim, '2026-10-31', CFG), null, 'not before the fallback date');
+  eq(hardFrostOnset(clim, '2026-11-20', CFG), '2026-11-01', 'fallback');
+  eq(hardFrostOnset([], '2027-01-15', CFG), '2026-11-01', 'no weather at all');
+});
+
+check('dormant from the first hard freeze until the emergence date', () => {
+  const onset = '2026-11-18';
+  eq(isDormant(PERENNIAL, '2026-11-17', null), false, 'no freeze yet');
+  eq(isDormant(PERENNIAL, '2026-11-18', onset), true, 'from the freeze');
+  eq(isDormant(PERENNIAL, '2027-05-19', onset), true, 'through the day before emergence');
+  eq(isDormant(PERENNIAL, '2027-05-20', onset), false, 'awake on the emergence date');
+  ok(plants.filter(p => !p.dormancy).every(p => !isDormant(p, '2027-01-15', onset)),
+     'no plant without a dormancy field is ever dormant');
+});
+
+check('a dormant plant uses no water, but rain still refills it', () => {
+  const days = tempDays('2026-11-10', '2026-12-10', { et0: 0.05, lows: { '2026-11-20': 25 } });
+  const { plant: slept } = simulate({ ...PERENNIAL }, days, CFG);
+  const { plant: awake } = simulate({ ...PERENNIAL, dormancy: undefined }, days, CFG);
+  const before = simulate({ ...PERENNIAL }, days.filter(d => d.date < '2026-11-20'), CFG).plant;
+  near(slept.depletionGal, before.depletionGal, 1e-12, 'nothing used after the freeze');
+  ok(awake.depletionGal > slept.depletionGal * 2, 'the same plant awake keeps drying');
+
+  const wet = tempDays('2026-12-01', '2026-12-03', { rain: d => d === '2026-12-02' ? 0.5 : 0, lo: 20 });
+  const p = { ...PERENNIAL, depletionGal: 1.0 };
+  const cond = conditionsOn(wet, '2026-12-02', CFG);
+  ok(stepDay(p, { ...wet[1], frostOnset: cond.frostOnset }, CFG) < 1.0, 'rain refills a dormant plant');
+});
+
+check('a dormant plant is never due, even bone dry', () => {
+  const p = { ...PERENNIAL, depletionGal: 99 };
+  const cond = { frostOnset: '2026-11-18', frozen: false };
+  const r = recommend(p, CFG, '2027-01-15', cond);
+  eq(r.dormant, true, 'flagged dormant');
+  eq(r.due, false, 'not due');
+  eq(recommend(p, CFG, '2027-05-25', cond).due, true, 'due again once emerged and dry');
+});
+
+check('establishment clock starts at estabFrom when a plant has one', () => {
+  eq(estabStart(PERENNIAL), '2027-05-20', 'estabFrom wins');
+  eq(estabStart(byId('thuja')), byId('thuja').planted, 'everything else uses planted');
+  near(kEstab(PERENNIAL, '2027-05-20', CFG), k0(PERENNIAL, CFG), 1e-12, 'K_e = K0 at emergence');
+  near(kEstab(PERENNIAL, '2027-03-01', CFG), k0(PERENNIAL, CFG), 1e-12, 'and not decayed while dormant');
+  near(rootAccess(PERENNIAL, '2027-05-20', CFG), 0.90, 1e-12, 'a(t) = a0 at emergence');
+  ok(kEstab(PERENNIAL, '2027-09-01', CFG) < k0(PERENNIAL, CFG), 'decays after emergence');
+});
+
+check('ground counts as frozen after two days with highs at or below 32 °F', () => {
+  const days = tempDays('2027-01-01', '2027-01-10',
+    { highs: { '2027-01-04': 31, '2027-01-07': 30, '2027-01-09': 32 } });
+  eq(groundFrozen(days, '2027-01-04', CFG), false, 'one cold day is not enough');
+  eq(groundFrozen(days, '2027-01-08', CFG), false, 'two cold days that are not consecutive');
+  const run = tempDays('2027-01-01', '2027-01-03', { highs: { '2027-01-02': 32, '2027-01-03': 28 } });
+  eq(groundFrozen(run, '2027-01-03', CFG), true, 'two in a row, 32 °F included');
+  eq(groundFrozen(tempDays('2027-01-08', '2027-01-09', { hi: null }), '2027-01-09', CFG), false,
+     'a missing high never counts as frozen');
+  eq(groundFrozen([], '2027-01-09', CFG), false, 'no weather, no rule');
+});
+
+check('frozen ground lifts only after two consecutive days above 32 °F', () => {
+  // Freeze on the 2nd-3rd; one mild day on the 4th; cold again; then two mild
+  // days on the 7th-8th; a gap in the data during a later cold spell.
+  const days = tempDays('2027-01-01', '2027-01-14', {
+    hi: 25,
+    highs: { '2027-01-01': 40, '2027-01-04': 38, '2027-01-07': 36, '2027-01-08': 41,
+             '2027-01-11': null, '2027-01-12': 40, '2027-01-13': null, '2027-01-14': 40 },
+  });
+  eq(groundFrozen(days, '2027-01-03', CFG), true, 'frozen after two cold days');
+  eq(groundFrozen(days, '2027-01-04', CFG), true, 'one thawing day does not lift it');
+  eq(groundFrozen(days, '2027-01-05', CFG), true, 'still frozen when it turns cold again');
+  eq(groundFrozen(days, '2027-01-07', CFG), true, 'first of two mild days: still frozen');
+  eq(groundFrozen(days, '2027-01-08', CFG), false, 'second consecutive mild day lifts it');
+  eq(groundFrozen(days, '2027-01-10', CFG), true, 'refreezes after two cold days');
+  eq(groundFrozen(days, '2027-01-14', CFG), true,
+     'mild days split by missing highs are not consecutive, so it stays frozen');
+});
+
+check('frozen ground stops every plant being due, but not the bookkeeping', () => {
+  const p = { ...byId('juniper-1') };
+  p.depletionGal = effectiveCapacityGal(p, '2027-01-05', CFG);
+  const frozen = recommend(p, CFG, '2027-01-05', { frostOnset: '2026-11-18', frozen: true });
+  eq(frozen.due, false, 'an evergreen is not due on frozen ground');
+  eq(frozen.frozen, true, 'flagged');
+  ok(frozen.depletionFrac > 0.9 && frozen.gallons > 0, 'depletion and dose still reported');
+  eq(recommend(p, CFG, '2027-01-07', { frostOnset: '2026-11-18', frozen: false }).due, true,
+     'due again after the thaw — evergreens may be watered in a dry winter spell');
+});
+
+check('the season replay applies dormancy from the weather (store)', () => {
+  const weather = tempDays('2026-11-10', isoDay(), { et0: 0.05, lows: { '2026-11-20': 25 } });
+  const st = { plants: [{ ...PERENNIAL }, { ...PERENNIAL, id: 'awake', dormancy: undefined }],
+               log: [], removedSeedIds: [], cfg: CFG, site: {} };
+  store.rebuild(st, weather);
+  const before = simulate({ ...PERENNIAL }, weather.filter(d => d.date < '2026-11-20'), CFG).plant;
+  near(st.plants[0].depletionGal, before.depletionGal, 1e-12, 'dormant since the freeze');
+  ok(st.plants[1].depletionGal > st.plants[0].depletionGal, 'non-dormant twin kept drying');
+});
+
+// ── the November 2026 plantings ─────────────────────────────────────────────
+check('mallow and inkberries are seeded with their own dates and rules', () => {
+  const mallow = byId('hibiscus');
+  const ink = ['ilex-glabra-1', 'ilex-glabra-2', 'ilex-glabra-3'].map(byId);
+  ok(mallow && ink.every(Boolean), 'all four present');
+  ok([mallow, ...ink].every(p => p.planted === '2026-11-15'), 'planted 15 November');
+  eq(madFor(mallow, CFG), 0.25, 'mallow tolerates less drying');
+  ok(mallow.dormancy && estabStart(mallow) === '2027-05-20', 'mallow dormant, clock from emergence');
+  ok(ink.every(p => !p.dormancy && estabStart(p) === '2026-11-15' && madFor(p, CFG) === CFG.mad),
+     'inkberries: evergreen, no dormancy, default threshold');
+  ok([mallow, ...ink].every(p => p.photoCredit && p.photoSource), 'photos credited');
+});
+
+check('every seed plant is placed inside the plot, and the new ones overlap nothing', () => {
+  ok(plants.every(p => Number.isFinite(p.x) && p.x >= 0 && p.x <= 20 && p.y >= 0 && p.y <= 10),
+     'placed within 20 x 10 m');
+  const rad = p => Math.max(0.25, Math.min(1.6, (p.spreadFt * 0.3048) / 2));  // as the map draws it
+  for (const id of ['hibiscus', 'ilex-glabra-1', 'ilex-glabra-2', 'ilex-glabra-3']) {
+    const a = byId(id);
+    near(a.x, id === 'hibiscus' ? 16.7 : 0.6, 1e-9, `${id} x`);
+    for (const b of plants) {
+      if (b === a) continue;
+      ok(Math.hypot(a.x - b.x, a.y - b.y) > rad(a) + rad(b), `${id} overlaps ${b.id}`);
+    }
+  }
+});
+
+check('the replay does not integrate a plant before its planting date', () => {
+  const weather = seasonDays('2026-09-04', 0.12, 1000);   // no rain
+  const st = { plants: [{ ...byId('ilex-glabra-1') }, { ...byId('ilex-glabra-1'), id: 'early', planted: '2026-09-04' }],
+               log: [], removedSeedIds: [], cfg: CFG, site: {} };
+  store.rebuild(st, weather);
+  const ref = simulate({ ...byId('ilex-glabra-1'), depletionGal: 0 },
+                       weather.filter(d => d.date >= '2026-11-15'), CFG).plant;
+  near(st.plants[0].depletionGal, ref.depletionGal, 1e-9, 'counts only from 15 November');
+  ok(st.plants[1].depletionGal >= st.plants[0].depletionGal, 'an earlier planting has dried at least as much');
+});
+
+check('an export from before v1.17 gets the new thresholds from the defaults', () => {
+  const old = { ...CFG, mad: 0.4 };
+  for (const k of ['hardFrostF', 'frostFallback', 'frozenMaxF', 'frozenDays']) delete old[k];
+  const s = store.importJSON(JSON.stringify({ plants: [], log: [], cfg: old }));
+  eq(s.cfg.hardFrostF, 28, 'hardFrostF'); eq(s.cfg.frostFallback, '11-01', 'frostFallback');
+  eq(s.cfg.frozenMaxF, 32, 'frozenMaxF'); eq(s.cfg.frozenDays, 2, 'frozenDays');
+  eq(s.cfg.mad, 0.4, 'a tuned value is kept');
+  ok(Object.keys(CFG).every(k => s.cfg[k] !== undefined), 'no key left undefined');
+  eq(store.importJSON(JSON.stringify({ plants: [] })).cfg.frozenDays, 2, 'no cfg at all');
 });
 
 // ── adding and deleting plants ──────────────────────────────────────────────

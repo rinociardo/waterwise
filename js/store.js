@@ -1,6 +1,6 @@
 // store.js — persistence and the daily integration step.
 
-import { DEFAULT_CFG, stepDay, effectiveCapacityGal, clamp } from './model.js';
+import { DEFAULT_CFG, stepDay, effectiveCapacityGal, clamp, hardFrostOnset } from './model.js';
 import { seedPlants } from './plants.js';
 import { isoDay, addDays } from './weather.js';
 
@@ -86,13 +86,40 @@ export function mergeSeed(savedPlants, removedSeedIds = []) {
   return { plants: [...merged, ...custom], added, updated, removed };
 }
 
+/** Merge the seed into a loaded state and, if the plant list changed, set it up
+ *  for a replay from scratch.
+ *
+ *  A new plant has no integration history, and changed dimensions invalidate
+ *  the old depletion figures. Resetting lastStepDate alone is not enough: the
+ *  load path then calls advanceToToday(), which would replay the whole season
+ *  ON TOP of every plant's existing depletion (ATBD finding F3). Zeroing it
+ *  here makes that replay identical to rebuild(). The log makes this safe. */
+export function reconcileSeed(s) {
+  const m = mergeSeed(s.plants, s.removedSeedIds);
+  s.plants = m.plants;
+  s.seedMerge = m;
+  if (m.added || m.updated || m.removed) {
+    for (const p of s.plants) p.depletionGal = 0;
+    s.lastStepDate = null;
+  }
+  return m;
+}
+
+/** Forward-compatible config: keys a saved state or an export predates (the
+ *  v1.17 dormancy and frozen-ground thresholds, say) come from DEFAULT_CFG;
+ *  keys it does carry are kept, so tuned values survive. */
+export function withDefaults(cfg) {
+  const out = { ...DEFAULT_CFG };
+  for (const [k, v] of Object.entries(cfg || {})) if (v !== undefined && v !== null) out[k] = v;
+  return out;
+}
+
 export function load() {
   try {
     const raw = localStorage.getItem(KEY);
     if (!raw) return defaultState();
     const s = JSON.parse(raw);
-    // forward-compatible merge so new config keys appear without wiping state
-    s.cfg = { ...DEFAULT_CFG, ...(s.cfg || {}) };
+    s.cfg = withDefaults(s.cfg);
     if (!Array.isArray(s.log)) s.log = [];
 
     if (!Array.isArray(s.removedSeedIds)) s.removedSeedIds = [];
@@ -102,13 +129,7 @@ export function load() {
     // looks meaningful in an export.
     delete s.logDate;
     migrateSite(s);
-    const m = mergeSeed(s.plants, s.removedSeedIds);
-    s.plants = m.plants;
-    s.seedMerge = m;
-    // A new plant has no integration history, and changed dimensions invalidate
-    // the old depletion figures — so replay from scratch. The log makes that safe.
-    if (m.added || m.updated || m.removed) s.lastStepDate = null;
-
+    reconcileSeed(s);
     return s;
   } catch {
     return defaultState();
@@ -179,9 +200,14 @@ export function advanceToToday(state, weatherDays) {
       date: cursor,
       et0In: w ? w.et0In : fallbackET0(cursor),
       rainIn: w ? w.rainIn : 0,
+      // Season's first hard freeze so far, for plants with a dormancy period.
+      frostOnset: hardFrostOnset(weatherDays, cursor, state.cfg),
     };
     for (const p of state.plants) {
       if (isRetired(p, cursor)) continue;
+      // Not in the ground yet: nothing to integrate. Without this a plant added
+      // in November was dried out by every day since the first planting.
+      if (p.planted && cursor < p.planted) continue;
       p.depletionGal = stepDay(
         { ...p, depletionGal: p.depletionGal },
         { ...day, irrigationGal: irrigationOn(state, p.id, cursor) },
@@ -339,6 +365,7 @@ export function addPlant(state, { name, from, planted }) {
     photo: base.photo,
   };
   delete p.retireAfter;
+  delete p.estabFrom;      // a copy starts its own establishment clock
   state.plants.push(p);
   return p;
 }
@@ -377,6 +404,6 @@ export function exportJSON(state) {
 export function importJSON(text) {
   const s = JSON.parse(text);
   if (!s || !Array.isArray(s.plants)) throw new Error('Not a WaterWise export');
-  s.cfg = { ...DEFAULT_CFG, ...(s.cfg || {}) };
+  s.cfg = withDefaults(s.cfg);
   return s;
 }

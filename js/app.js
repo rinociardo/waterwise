@@ -1,11 +1,11 @@
 import {
-  recommend, applyReading, reservoirGal, kEstab, k0, madFor, BANDS, DEFAULT_CFG,
+  recommend, conditionsOn, applyReading, reservoirGal, kEstab, k0, madFor, BANDS, DEFAULT_CFG,
 } from './model.js';
 import * as store from './store.js';
 import { seedPlants } from './plants.js';
 import { getWeather, isoDay, rainWindow, climatologyET0 } from './weather.js';
 
-export const APP_VERSION = '1.16.0';   // bump with sw.js CACHE on every release
+export const APP_VERSION = '1.17.0';   // bump with sw.js CACHE on every release
 
 let state = store.load();
 let weather = { days: [], source: 'climatology' };
@@ -28,6 +28,9 @@ const el = (tag, attrs = {}, ...kids) => {
 };
 
 const gal = v => (Math.round(v * 2) / 2).toFixed(1).replace(/\.0$/, '');
+/** '05-20' -> 'May 20' */
+const monthDay = mmdd => new Date(`2000-${mmdd}T12:00:00`)
+  .toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 
 // ── boot ────────────────────────────────────────────────────────────────────
 // NOTE: init() is invoked at the BOTTOM of this file, not here. Function
@@ -55,10 +58,16 @@ function todayWeather() {
       || { date: today(), et0In: climatologyET0(today()), rainIn: 0 };
 }
 
+/** Dormancy and frozen ground for today, from the weather we have. */
+function todayConditions() {
+  return conditionsOn(weather.days, today(), state.cfg);
+}
+
 function rows() {
+  const cond = todayConditions();
   return state.plants
     .filter(p => !store.isRetired(p, today()))
-    .map(p => ({ p, r: recommend(p, state.cfg) }))
+    .map(p => ({ p, r: recommend(p, state.cfg, today(), cond) }))
     .sort((a, b) => b.r.depletionFrac - a.r.depletionFrac);
 }
 
@@ -156,6 +165,11 @@ function viewToday() {
       weather.source === 'cache'
         ? 'Using cached weather — no connection right now.'
         : 'No weather data reached this device. Figures below use a seasonal average, not today’s actual conditions.') : null,
+
+    todayConditions().frozen ? el('p', { class: 'warn' },
+      `Ground probably frozen — ${state.cfg.frozenDays} days running with highs at or below `
+      + `${state.cfg.frozenMaxF} °F. Nothing is listed as due until ${state.cfg.frozenDays} days `
+      + 'in a row have been above it; water poured now runs off.') : null,
 
     // The bulk bar lives OUTSIDE the due section on purpose. It used to sit
     // inside it, which meant that logging the last due plant took the whole
@@ -289,7 +303,8 @@ function plantRow({ p, r }, actionable) {
       thumb(p, 'thumb-sm'),
       el('div', { class: 'grow' },
         el('div', { class: 'name' }, p.name),
-        el('div', { class: 'sub' }, `${p.sizeLabel} · ${p.botanical} ${p.cultivar}`)),
+        el('div', { class: 'sub' }, `${p.sizeLabel} · ${p.botanical} ${p.cultivar}`
+          + (r.dormant ? ` · dormant until ${monthDay(p.dormancy.until)}` : ''))),
       el('div', { class: 'dose' },
         el('strong', { style: `${cvars};color:var(--gauge)` },
           actionable ? `${gal(r.gallons)} gal` : `${left}%`),
@@ -469,7 +484,11 @@ function viewPlants() {
           el('div', { class: 'grow' },
             el('div', { class: 'name' }, p.name),
             el('div', { class: 'sub' }, `${p.sizeLabel} · ring ${p.ringDiaFt || '—'} ft · nursery ${p.nurseryGal} gal`),
-            p.blurb ? el('p', { class: 'blurb' }, p.blurb) : null),
+            p.blurb ? el('p', { class: 'blurb' }, p.blurb) : null,
+            p.photoCredit ? el('p', { class: 'credit' }, 'Photo: ',
+              p.photoSource
+                ? el('a', { href: p.photoSource, target: '_blank', rel: 'noopener' }, p.photoCredit)
+                : p.photoCredit) : null),
           el('div', { class: 'dose' },
             el('strong', {}, `${gal(cap)} gal`),
             el('span', { class: 'sub' }, 'capacity')),

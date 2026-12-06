@@ -70,6 +70,8 @@ h3{font-size:.72rem;text-transform:uppercase;letter-spacing:.09em;color:var(--fa
 .thumb-sm{width:44px;height:44px}
 .thumb-lg{width:72px;height:72px}
 .blurb{margin:.35rem 0 0;font-size:.78rem;line-height:1.4;color:var(--soft);max-width:42em}
+.credit{margin:.25rem 0 0;font-size:.68rem;color:var(--soft)}
+.credit a{color:inherit}
 .seg-label{font-size:.7rem;text-transform:uppercase;letter-spacing:.07em;
   color:var(--faint);margin-right:.15rem}
 .name{font-weight:600;font-size:.95rem}

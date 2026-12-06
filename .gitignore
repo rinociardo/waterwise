@@ -1,3 +1,6 @@
 node_modules/
 .DS_Store
 *.log
+
+# The ATBD stays out of the public repo
+docs/*.pdf

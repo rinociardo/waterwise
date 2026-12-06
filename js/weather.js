@@ -44,14 +44,15 @@ function writeCache(obj) {
 
 /**
  * Fetch daily ET0 and precipitation.
- * Returns { days: [{date, et0In, rainIn}], source, fetchedAt, error? }
+ * Returns { days: [{date, et0In, rainIn, tMaxF, tMinF}], source, fetchedAt, error? }
+ * Temperatures are °F, null when unknown.
  * source is 'live' | 'cache' | 'climatology'.
  */
 export async function getWeather({ lat, lon, pastDays = 30, forecastDays = 7 }) {
   const params = new URLSearchParams({
     latitude: String(lat),
     longitude: String(lon),
-    daily: 'et0_fao_evapotranspiration,precipitation_sum,temperature_2m_max',
+    daily: 'et0_fao_evapotranspiration,precipitation_sum,temperature_2m_max,temperature_2m_min',
     past_days: String(Math.min(92, pastDays)),
     forecast_days: String(Math.min(16, forecastDays)),
     timezone: 'auto',
@@ -74,7 +75,9 @@ export async function getWeather({ lat, lon, pastDays = 30, forecastDays = 7 }) 
       date,
       et0In: mmToIn(d.et0_fao_evapotranspiration?.[i]),
       rainIn: mmToIn(d.precipitation_sum?.[i]),
-      tMaxF: num(d.temperature_2m_max?.[i]),
+      // Temperatures stay null when missing. 0 would read as a hard freeze.
+      tMaxF: tempOrNull(d.temperature_2m_max?.[i]),
+      tMinF: tempOrNull(d.temperature_2m_min?.[i]),
     })).filter(x => Number.isFinite(x.et0In));
 
     // Sanity guard: a plausible daily ET0 anywhere on earth is 0-0.5 in.
@@ -102,7 +105,7 @@ export async function getWeather({ lat, lon, pastDays = 30, forecastDays = 7 }) 
   }
 }
 
-function num(v) { return Number.isFinite(v) ? v : 0; }
+function tempOrNull(v) { return Number.isFinite(v) ? v : null; }
 function mmToIn(v) { return Number.isFinite(v) ? v / 25.4 : 0; }
 function median(a) {
   if (!a.length) return NaN;
@@ -115,7 +118,7 @@ function synthesise(pastDays, forecastDays) {
   const out = [];
   for (let i = -pastDays; i < forecastDays; i++) {
     const date = addDays(today, i);
-    out.push({ date, et0In: climatologyET0(date), rainIn: 0, tMaxF: null });
+    out.push({ date, et0In: climatologyET0(date), rainIn: 0, tMaxF: null, tMinF: null });
   }
   return out;
 }

@@ -45,6 +45,15 @@ export const DEFAULT_CFG = {
   learnRate: 0.06,      // per-disagreement adjustment to kSite
   kSiteMin: 0.5,
   kSiteMax: 2.0,
+
+  // Dormancy (plants that carry a `dormancy` field) and frozen ground (all)
+  hardFrostF: 28,       // a daily low at or below this is a hard freeze (NWS);
+                        // the season's first one starts dormancy
+  frostFallback: '11-01', // MM-DD used when no temperature data covers the
+                        // season at all (offline climatology, old cache)
+  frozenMaxF: 32,       // daily highs at or below this ...
+  frozenDays: 2,        // ... on this many consecutive days ending today mean
+                        // the ground is treated as frozen: nothing is due
 };
 
 // Seed values for kSite by sun exposure. These are only a starting guess;
@@ -95,7 +104,7 @@ export function reservoirGal(p, cfg = DEFAULT_CFG) {
  *  cadence instead of predicting a leisurely weekly soak. */
 export function rootAccess(p, dateISO, cfg = DEFAULT_CFG) {
   const a0 = p.rootAccess0 ?? 0.9;
-  const t = Math.max(0, daysBetween(p.planted, dateISO));
+  const t = Math.max(0, daysBetween(estabStart(p), dateISO));
   return 1 - (1 - a0) * Math.exp(-t / cfg.tauDays);
 }
 
@@ -114,13 +123,20 @@ export function k0(p, cfg = DEFAULT_CFG) {
   return clamp(raw, cfg.k0Min, cfg.k0Max);
 }
 
+/** Day the establishment clock starts: the planting date, unless the plant
+ *  says otherwise. A herbaceous perennial planted dormant in November grows no
+ *  roots until it emerges, so its clock starts at emergence (`estabFrom`). */
+export function estabStart(p) {
+  return p.estabFrom || p.planted;
+}
+
 export function daysBetween(aISO, bISO) {
   return Math.round((Date.parse(bISO) - Date.parse(aISO)) / 86400000);
 }
 
 /** Establishment coefficient on a given date, decaying toward 1.0. */
 export function kEstab(p, dateISO, cfg = DEFAULT_CFG) {
-  const t = Math.max(0, daysBetween(p.planted, dateISO));
+  const t = Math.max(0, daysBetween(estabStart(p), dateISO));
   return 1 + (k0(p, cfg) - 1) * Math.exp(-t / cfg.tauDays);
 }
 
@@ -138,12 +154,93 @@ export function rainGainGal(p, rainIn, cfg = DEFAULT_CFG) {
   return throughfall * ballAreaSqft(p) * GAL_PER_IN_SQFT;
 }
 
+// ── Dormancy and frozen ground ──────────────────────────────────────────────
+// Weather days may carry tMinF / tMaxF (°F, null when unknown). These helpers
+// take the day list rather than one day because both rules look back in time.
+
+const isoOf = d => d.toISOString().slice(0, 10);
+const noon = iso => new Date(iso + 'T12:00:00');
+
+/** Start of the dormant season containing dateISO: 1 August, so one season
+ *  runs from late summer through the following spring. */
+export function seasonStart(dateISO) {
+  const y = +dateISO.slice(0, 4), m = +dateISO.slice(5, 7);
+  return `${m >= 8 ? y : y - 1}-08-01`;
+}
+
+/** First hard freeze of the season containing dateISO, on or before dateISO;
+ *  null if there has not been one.
+ *
+ *  If the weather list holds no low temperature at all for this season (offline
+ *  climatology, or a cache from before lows were fetched), fall back to a fixed
+ *  date rather than never going dormant. If it holds some lows and none was a
+ *  hard freeze, there has been no hard freeze as far as we know. */
+export function hardFrostOnset(days, dateISO, cfg = DEFAULT_CFG) {
+  const start = seasonStart(dateISO);
+  let sawLow = false;
+  let first = null;
+  for (const d of days) {
+    if (d.date < start || d.date > dateISO || !Number.isFinite(d.tMinF)) continue;
+    sawLow = true;
+    if (d.tMinF <= cfg.hardFrostF && (!first || d.date < first)) first = d.date;
+  }
+  if (first || sawLow) return first;
+  const fallback = `${start.slice(0, 4)}-${cfg.frostFallback}`;
+  return fallback <= dateISO ? fallback : null;
+}
+
+/** Is this plant dormant on dateISO? Only plants with a `dormancy` field ever
+ *  are: { from: 'hardFrost', until: 'MM-DD' } — dormant from the season's
+ *  first hard freeze until the emergence date the following spring. */
+export function isDormant(p, dateISO, frostOnsetISO) {
+  if (!p.dormancy || !frostOnsetISO) return false;
+  const until = `${+seasonStart(dateISO).slice(0, 4) + 1}-${p.dormancy.until}`;
+  return dateISO >= frostOnsetISO && dateISO < until;
+}
+
+/** Is the ground frozen on dateISO? A latch with symmetric hysteresis:
+ *  it freezes after frozenDays consecutive days with highs at or below
+ *  frozenMaxF, and thaws only after frozenDays consecutive days above it, so
+ *  a single mild afternoon in a cold spell does not reopen watering. Air
+ *  temperature is a proxy: mulched soil freezes later and thaws later.
+ *
+ *  A day with no high recorded counts towards neither run and breaks both;
+ *  the latch keeps its state across it. With no temperatures at all the
+ *  ground is never frozen. */
+export function groundFrozen(days, dateISO, cfg = DEFAULT_CFG) {
+  const n = cfg.frozenDays;
+  let frozen = false, cold = 0, warm = 0, prev = null;
+  const upTo = days.filter(d => d.date <= dateISO)
+                   .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  for (const d of upTo) {
+    // A gap in the dates breaks a run just as a missing value does.
+    if (prev && daysBetween(prev, d.date) !== 1) { cold = 0; warm = 0; }
+    prev = d.date;
+    if (!Number.isFinite(d.tMaxF)) { cold = 0; warm = 0; continue; }
+    if (d.tMaxF <= cfg.frozenMaxF) { cold++; warm = 0; if (cold >= n) frozen = true; }
+    else                           { warm++; cold = 0; if (warm >= n) frozen = false; }
+  }
+  return frozen;
+}
+
+/** Everything about the day that is not the plant: what recommend() and
+ *  stepDay() need to apply dormancy and frozen ground. */
+export function conditionsOn(days, dateISO, cfg = DEFAULT_CFG) {
+  return {
+    frostOnset: hardFrostOnset(days, dateISO, cfg),
+    frozen: groundFrozen(days, dateISO, cfg),
+  };
+}
+
 /** Advance one plant by one day. Returns the new depletion in gallons.
  *  irrigationGal is what was poured (gross); applyEff converts it to what
- *  actually soaked into the root zone. */
+ *  actually soaked into the root zone. A dormant plant uses nothing, but rain
+ *  and irrigation still refill it. day.frostOnset comes from conditionsOn(). */
 export function stepDay(p, day, cfg = DEFAULT_CFG) {
   const cap = effectiveCapacityGal(p, day.date, cfg);
-  const use = dailyUseGal(p, day.et0In, day.date, cfg);
+  const use = isDormant(p, day.date, day.frostOnset)
+    ? 0
+    : dailyUseGal(p, day.et0In, day.date, cfg);
   const gain = rainGainGal(p, day.rainIn, cfg);
   const irr = (day.irrigationGal ?? 0) * applyEff(p);
   return clamp((p.depletionGal ?? 0) + use - gain - irr, 0, cap);
@@ -167,14 +264,18 @@ export function madFor(p, cfg = DEFAULT_CFG) {
   return clamp(p.mad ?? cfg.mad, 0.1, 0.9);
 }
 
-/** What to do with this plant today. */
-export function recommend(p, cfg = DEFAULT_CFG, dateISO = todayISO()) {
+/** What to do with this plant today. `cond` is conditionsOn() for that date;
+ *  without it, dormancy and frozen ground are not applied. */
+export function recommend(p, cfg = DEFAULT_CFG, dateISO = todayISO(), cond = {}) {
   const full = reservoirGal(p, cfg);
   const cap = effectiveCapacityGal(p, dateISO, cfg);
   const dep = clamp(p.depletionGal ?? 0, 0, cap);
   const frac = cap > 0 ? dep / cap : 0;
   // Muted plants are still tracked and still shown — they just never nag.
-  const due = !p.muted && frac >= madFor(p, cfg);
+  // Neither does a dormant plant, nor anything while the ground is frozen.
+  const dormant = isDormant(p, dateISO, cond.frostOnset);
+  const frozen = !!cond.frozen;
+  const due = !p.muted && !dormant && !frozen && frac >= madFor(p, cfg);
 
   // Net water to deliver: what the plant actually used, but never less than a
   // meaningful share of the whole ball — the point is to wet the full depth,
@@ -194,6 +295,8 @@ export function recommend(p, cfg = DEFAULT_CFG, dateISO = todayISO()) {
     fullCapacityGal: full,
     mad: madFor(p, cfg),
     muted: !!p.muted,
+    dormant,
+    frozen,
     gallons: Math.max(gal, cfg.minDoseGal),
     band: bandForFraction(frac),
   };
@@ -260,8 +363,9 @@ export function simulate(plant, days, cfg = DEFAULT_CFG, autoWater = false) {
   let p = { ...plant };
   const events = [];
   for (const day of days) {
-    p.depletionGal = stepDay(p, day, cfg);
-    const r = recommend(p, cfg);
+    const cond = conditionsOn(days, day.date, cfg);
+    p.depletionGal = stepDay(p, { ...day, frostOnset: cond.frostOnset }, cfg);
+    const r = recommend(p, cfg, day.date, cond);   // as of the simulated day (ATBD F1)
     if (autoWater && r.due) {
       events.push({ date: day.date, gallons: r.gallons });
       p.depletionGal = 0;
